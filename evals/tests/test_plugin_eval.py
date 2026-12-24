@@ -192,6 +192,44 @@ AGGREGATE = {
                         "without": [{"score": 0, "passed": False, "turns": 1, "costUsd": 0.002, "graders": []}]}}],
 }
 
+# The wording Claude loaded in the 2026-11-15 sweep; only its YAML encoding may change.
+SUN_STUDY_DESCRIPTION = (
+    "Headless sun-path and direct-sun-hours analysis from a script, no Rhino or Grasshopper GUI and no Rhino MCP. "
+    "Ladybug Tools computes sun positions for a site (lat/lon/tz, an EPW, or the los-angeles-ca preset), and "
+    "trimesh/Embree casts rays from an analysis grid toward the sun through context geometry (.3dm, .stl, .obj, "
+    ".ply). Outputs per-point hours as CSV, a JSON summary and a plan heatmap PNG. It can also print a sun "
+    'altitude/azimuth table. Use when asked about "sun hours", "direct sun hours", "shadow study", "winter sun", '
+    '"solar access", "sun path", "how much sun does the courtyard get", "is this space shaded on Dec 21", or for a '
+    "numeric check of a massing's sun exposure. Direct sun only: not for daylight factor, sDA/ASE, illuminance or "
+    "glare, which need a diffuse-sky daylight simulation."
+)
+
+
+def strict_scalar(raw):
+    """Decode a one-line frontmatter value the way a strict YAML loader would accept it, or raise ValueError."""
+    if raw.startswith('"'):
+        value = json.loads(raw)  # A JSON string is a valid YAML double-quoted scalar.
+        if not isinstance(value, str):
+            raise ValueError("not a string scalar")
+        return value
+    if not raw or ": " in raw or " #" in raw or raw[0] in "[]{}&*!|>'%@`#,":
+        raise ValueError("plain scalar is not strict YAML; quote it")
+    return raw
+
+
+class SkillFrontmatterTests(unittest.TestCase):
+    def test_sun_study_description_is_a_strict_yaml_scalar(self):
+        meta = frontmatter((eval_common.ROOT / "skills/sun-study/SKILL.md").read_text(encoding="utf-8"))
+        self.assertEqual(set(meta), {"name", "description"})
+        self.assertEqual(meta["name"], "sun-study")
+        self.assertEqual(strict_scalar(meta["description"]), SUN_STUDY_DESCRIPTION)
+
+    def test_historical_unquoted_description_is_rejected(self):
+        # SkillEvaluator: "mapping values are not allowed here" at "Direct sun only: not for".
+        with self.assertRaises(ValueError):
+            strict_scalar(SUN_STUDY_DESCRIPTION)
+        self.assertEqual(strict_scalar("Plain text, no colon-space."), "Plain text, no colon-space.")
+
 
 class SummaryTests(unittest.TestCase):
     def test_error_paths_are_scrubbed_in_json_and_markdown(self):
