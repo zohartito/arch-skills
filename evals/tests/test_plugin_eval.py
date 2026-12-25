@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import sys
 import tempfile
 import unittest
@@ -470,6 +471,31 @@ class ValidationTests(unittest.TestCase):
                 self.assertEqual(plugin_eval.main(["validate-results", str(good), "--scope", "smoke"]), 0)
                 self.assertEqual(plugin_eval.main(["validate-results", str(SMOKE_JSON)]), 2)
             self.assertIn('"verdict": "valid"', out.getvalue())
+
+    def test_readme_smoke_recipe_accepts_a_clean_smoke_run(self):
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        command = re.search(r"python3 evals/plugin_eval\.py summarize .*?\n.*?\n", readme)[0].replace("\\\n", " ")
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp).as_posix()
+            Path(tmp, "aggregate-result.json").write_text(json.dumps({**valid_result(), "suite": {"tagFilters": ["smoke"]}}))
+            argv = shlex.split(command.replace("<scratch dir>", scratch).replace("evals/results/", scratch + "/").replace("<date>", "smoke"))[2:]
+            self.assertEqual(plugin_eval.main(argv), 0)
+            self.assertIn("Verdict: **VALID**", Path(tmp, "plugin-eval-smoke.md").read_text(encoding="utf-8"))
+
+    def test_markdown_lists_missing_cases(self):
+        lines = plugin_eval.validation_markdown(self.check(valid_result()))
+        missing = [line for line in lines if line.startswith("- Missing cases: ")]
+        self.assertEqual(len(missing), 1)
+        self.assertTrue(missing[0].startswith("- Missing cases: 66; "))
+        self.assertIn("sun-study", missing[0])
+
+    def test_min_runs_must_be_at_least_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            good = Path(tmp, "good.json")
+            good.write_text(json.dumps(valid_result()))
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+                plugin_eval.main(["validate-results", str(good), "--scope", "smoke", "--min-runs", "0"])
+            self.assertEqual(raised.exception.code, 2)
 
 
 TIER1 = {

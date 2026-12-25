@@ -436,6 +436,7 @@ def validation_markdown(v):
              f"Verdict: **{v['verdict'].upper()}** for scope `{v['scope']}` with at least {v['minRuns']} run(s) per arm; "
              f"full-suite valid: {v['fullSuiteValid']}. Upstream scores above are copied as reported.", "",
              f"- Expected cases present: {v['coverage']}; valid cases: {v['validCoverage']}",
+             f"- Missing cases: {len(v['missing'])}" + "".join(f"; {c}" for c in v["missing"]),
              f"- Errored runs: {len(v['erroredRuns'])}" + "".join(f"; {e['case']} ({e['arm']})" for e in v["erroredRuns"]),
              f"- Content passes without a Skill call: {len(v['contentPassWithoutSkill'])}"
              + "".join(f"; {c}" for c in v["contentPassWithoutSkill"])]
@@ -466,6 +467,13 @@ def validate_results(source, scope="full", min_runs=1, skills=SUITE_SKILLS):
     return 0 if result["verdict"] == "valid" else 2
 
 
+def positive_int(text):
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {value}")
+    return value
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="action", required=True)
@@ -480,7 +488,7 @@ def main(argv=None):
     v.add_argument("aggregate", type=Path)
     for p in (s, v):
         p.add_argument("--scope", choices=("smoke", "full"), default="full")
-        p.add_argument("--min-runs", type=int, default=1, help="minimum runs required per arm and case")
+        p.add_argument("--min-runs", type=positive_int, default=1, help="minimum runs required per arm and case (>= 1)")
         p.add_argument("--skill", action="append", choices=SUITE_SKILLS,
                        help="limit expected cases to these skills (repeatable; default all)")
     args = parser.parse_args(argv)

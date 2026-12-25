@@ -221,7 +221,7 @@ python3 evals/plugin_eval.py build      # rewrite evals/plugin-eval/ from trigge
 python3 evals/plugin_eval.py check      # exit 1 if the committed suite is out of date
 claude plugin eval . --tag smoke --runs 1 --model haiku --judge-model haiku \
   --max-cost-usd 1.5 --trust-plugin --no-publish --output-dir <scratch dir>
-python3 evals/plugin_eval.py summarize <scratch dir>/aggregate-result.json \
+python3 evals/plugin_eval.py summarize <scratch dir>/aggregate-result.json --scope smoke \
   --json-out evals/results/plugin-eval-<date>.json --md-out evals/results/plugin-eval-<date>.md
 ```
 
