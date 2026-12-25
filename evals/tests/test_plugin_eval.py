@@ -393,6 +393,85 @@ class PairedOutcomeTests(unittest.TestCase):
             self.assertIn("routing / sheet-review-pos-r01 (invalid): with error: exit 1: Reached maximum", text)
 
 
+def valid_result(scope="smoke", runs=1):
+    """A clean synthetic aggregate for every expected case in `scope`; no model is called."""
+    entries = []
+    for name, graders in plugin_eval.expected_cases(scope).items():
+        content = "-content-" in name
+        arms = {}
+        for arm in ("with", "without"):
+            names = [g for g in graders if not (content and arm == "without" and g == "skill-fired")]
+            arms[arm] = [run(True, [{"name": g, "type": "regex", "passed": True, "scored": not (content and g == "skill-fired")}
+                                    for g in names]) for _ in range(runs)]
+        entries.append({"name": name, "arms": arms})
+    return {"partial": False, "cases": entries}
+
+
+class ValidationTests(unittest.TestCase):
+    def check(self, result, **kw):
+        return plugin_eval.validate(plugin_eval.redact(result), **kw)
+
+    def test_saved_smoke_json_is_never_full_suite_valid(self):
+        saved = json.loads(SMOKE_JSON.read_text())
+        v = self.check(saved, skills=("sheet-review", "bambu-print-recipes"))
+        self.assertEqual((v["coverage"], v["validCoverage"], v["verdict"]), ("6/36", "4/36", "invalid"))
+        self.assertEqual([(e["case"], e["arm"]) for e in v["erroredRuns"]],
+                         [("sheet-review-neg-r45", "with"), ("sheet-review-pos-r01", "with")])
+        self.assertEqual(v["contentPassWithoutSkill"], ["sheet-review-content-hairline-small-text"])
+        for kw in ({}, {"scope": "smoke"}):
+            self.assertFalse(self.check(saved, **kw)["fullSuiteValid"])
+            self.assertEqual(self.check(saved, **kw)["verdict"], "invalid")
+        self.assertEqual(self.check(saved)["coverage"], "6/72")
+        self.assertEqual(plugin_eval.redact(saved)["aggregates"]["casesPassed"], 6)
+
+    def test_expected_cases_come_from_the_builder(self):
+        full = plugin_eval.expected_cases()
+        self.assertEqual(set(full), {str(c.name) for c in cases(plugin_eval.expected_files())})
+        self.assertEqual(set(plugin_eval.expected_cases("smoke")), plugin_eval.SMOKE)
+        self.assertEqual(full["sheet-review-content-hairline-small-text"],
+                         ["hairline-limit", "skill-fired", "text-limit", "verdict"])
+
+    def test_valid_fixtures_pass(self):
+        self.assertEqual(self.check(valid_result(), scope="smoke")["verdict"], "valid")
+        self.assertFalse(self.check(valid_result(), scope="smoke")["fullSuiteValid"])
+        v = self.check(valid_result("full", runs=3), min_runs=3)
+        self.assertEqual((v["verdict"], v["fullSuiteValid"], v["coverage"]), ("valid", True, "72/72"))
+
+    def test_unusable_evidence_is_rejected(self):
+        def broken(mutate, **kw):
+            result = valid_result()
+            mutate(result["cases"])
+            v = self.check(result, scope="smoke", **kw)
+            self.assertEqual(v["verdict"], "invalid")
+            return [p["problem"] for p in v["problems"]]
+        self.assertIn("duplicate case id (2 entries)", broken(lambda c: c.append(dict(c[0]))))
+        self.assertIn("unknown case id", broken(lambda c: c.append({"name": "made-up-case", "arms": {}})))
+        self.assertIn("without has 0 runs, need 1", broken(lambda c: c[0]["arms"].pop("without")))
+        self.assertIn("with missing graders: skill-fired, verdict, xy-distance",
+                      broken(lambda c: c[0]["arms"]["with"][0].update(graders=[])))
+        self.assertIn("with aborted", broken(lambda c: c[0]["arms"]["with"][0].update(aborted=True)))
+        self.assertIn("without skipped grading",
+                      broken(lambda c: c[0]["arms"]["without"][0].update(skippedPaidGraders=True)))
+        self.assertIn("with has 1 runs, need 3", broken(lambda c: None, min_runs=3))
+        result = valid_result()
+        result["cases"].pop()
+        self.assertTrue(self.check(result, scope="smoke")["missing"])
+        self.assertEqual(self.check({**valid_result(), "partial": True}, scope="smoke")["verdict"], "invalid")
+
+    def test_summarize_and_cli_exit_nonzero_for_unusable_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_json, out_md = Path(tmp, "s.json"), Path(tmp, "s.md")
+            self.assertEqual(plugin_eval.summarize(SMOKE_JSON, out_json, out_md, "offline", "smoke"), 2)
+            self.assertEqual(json.loads(out_json.read_text())["validation"]["verdict"], "invalid")
+            self.assertIn("Verdict: **INVALID** for scope `smoke`", out_md.read_text(encoding="utf-8"))
+            good = Path(tmp, "good.json")
+            good.write_text(json.dumps(valid_result()))
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(plugin_eval.main(["validate-results", str(good), "--scope", "smoke"]), 0)
+                self.assertEqual(plugin_eval.main(["validate-results", str(SMOKE_JSON)]), 2)
+            self.assertIn('"verdict": "valid"', out.getvalue())
+
+
 TIER1 = {
     "target_path": "/Users/someone/repo/skills/sun-study", "overall_status": "failed", "incomplete_scans": [],
     "severity_counts": {"critical": 0, "high": 1, "medium": 1, "low": 0},
