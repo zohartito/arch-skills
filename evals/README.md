@@ -221,7 +221,7 @@ python3 evals/plugin_eval.py build      # rewrite evals/plugin-eval/ from trigge
 python3 evals/plugin_eval.py check      # exit 1 if the committed suite is out of date
 claude plugin eval . --tag smoke --runs 1 --model haiku --judge-model haiku \
   --max-cost-usd 1.5 --trust-plugin --no-publish --output-dir <scratch dir>
-python3 evals/plugin_eval.py summarize <scratch dir>/aggregate-result.json \
+python3 evals/plugin_eval.py summarize <scratch dir>/aggregate-result.json --scope smoke \
   --json-out evals/results/plugin-eval-<date>.json --md-out evals/results/plugin-eval-<date>.md
 ```
 
@@ -229,6 +229,16 @@ The `smoke` tag selects six cases. Without `--tag` the command runs all 72 cases
 arms (432 agent runs) plus judge calls: that is a sweep, and it spends quota. The judge defaults to Haiku; the agent
 model defaults to the configured one. The tool's raw `aggregate-result.json` contains prompts, replies and local
 paths, so only the summarized JSON is committed. See `results/plugin-eval-2026-11-15.md`.
+
+`summarize` and `validate-results <json>` also check whether the result is usable evidence and exit 2 if it is not.
+Expected case IDs and grader names come from the same definitions as `build`. Use `--scope smoke|full`
+(default `full`), `--min-runs N` per arm, and `--skill NAME` (repeatable) to limit the expected skills. The check
+rejects duplicate or unknown cases, missing cases or arms, missing graders, errored, aborted or skipped-grading runs,
+partial runs and too few repeats. Upstream scores are copied unchanged; the verdict is reported beside them in
+`validation`. On the saved 2026-11-15 smoke run (recorded when the suite had two skills),
+`validate-results evals/results/plugin-eval-2026-11-15.json --skill sheet-review --skill bambu-print-recipes`
+reports 6/36 cases present, 4/36 valid, two errored with-arm runs and one content pass without a Skill call:
+`invalid`, never full-suite valid.
 
 `summarize` also accepts an already-summarized JSON. Besides mean Δ it adds `pairedOutcomes`: per case, G (failed
 without the skill, passed with it), R (regression: passed without, failed with), F (failed both) or H (passed both),

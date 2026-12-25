@@ -3,12 +3,14 @@
 
   build      write evals/plugin-eval/ from triggers.csv rows plus the content cases below
   check      exit 1 if the files on disk differ from what `build` would write
-  summarize  turn an aggregate-result.json into a redacted JSON and a Markdown table
+  summarize  turn an aggregate-result.json into a redacted JSON and a Markdown table, then
+             exit 2 unless validate-results would accept it
+  validate-results  print a JSON validity verdict (coverage, arms, graders, errors, repeats); exit 2 if unusable
 """
 
 import argparse
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import sys
 
 from eval_common import ROOT, scrub_paths as scrub
@@ -344,15 +346,132 @@ def summary_markdown(redacted, command):
     return "\n".join(head + lines + paired_markdown(paired_outcomes(redacted))) + "\n"
 
 
-def summarize(source, json_out, md_out, command):
-    redacted = redact(json.loads(Path(source).read_text()))
+def expected_cases(scope="full", skills=SUITE_SKILLS, rows=None):
+    """Case id -> grader names for `skills`, read from the same files `build` writes."""
+    cases = {}
+    for relative in expected_files(rows):
+        parts = PurePosixPath(relative).parts
+        if parts[0] not in skills:
+            continue
+        names = cases.setdefault(parts[1], set())
+        if parts[2] == "graders":
+            names.add(PurePosixPath(parts[3]).stem)
+    return {name: sorted(g) for name, g in sorted(cases.items()) if scope == "full" or name in SMOKE}
+
+
+def run_problem(run, arm, required):
+    if run.get("error"):
+        return f"{arm} error: {run['error']}"
+    for flag, label in (("aborted", "aborted"), ("skippedPaidGraders", "skipped grading")):
+        if run.get(flag):
+            return f"{arm} {label}"
+    if not isinstance(run.get("passed"), bool):
+        return f"{arm} outcome not boolean: {run.get('passed')!r}"
+    graders = {g.get("name"): g for g in run.get("graders") or []}
+    if set(graders) - set(required["all"]):
+        return f"{arm} unknown graders: {', '.join(sorted(map(str, set(graders) - set(required['all']))))}"
+    missing = sorted(set(required[arm]) - set(graders))
+    if missing:
+        return f"{arm} missing graders: {', '.join(missing)}"
+    if any(not isinstance(g.get("passed"), bool) for g in graders.values()):
+        return f"{arm} grading incomplete"
+    return None
+
+
+def validate(redacted, scope="full", min_runs=1, skills=SUITE_SKILLS):
+    """Machine-readable verdict on whether the result is usable evidence for `scope`; scores are not recomputed."""
+    expected = expected_cases(scope, skills)
+    known = expected_cases("full")
+    entries = redacted.get("cases") or []
+    names = [c.get("name") for c in entries]
+    problems, valid, errored, unscoped, no_skill = [], [], [], [], []
+    if redacted.get("partial"):
+        problems.append({"case": None, "problem": f"partial run: {redacted.get('partialReason')}"})
+    for case in entries:
+        name = case.get("name")
+        if names.count(name) > 1:
+            problems.append({"case": name, "problem": f"duplicate case id ({names.count(name)} entries)"})
+            continue
+        if name not in known:
+            problems.append({"case": name, "problem": "unknown case id"})
+            continue
+        if name not in expected:
+            unscoped.append(name)
+            continue
+        content = "-content-" in name
+        # Claude Code reports the content Skill indicator only in the with arm.
+        required = {"all": known[name], "with": known[name],
+                    "without": [g for g in known[name] if not (content and g == "skill-fired")]}
+        arms = case.get("arms") or {}
+        found = []
+        for arm in ("with", "without"):
+            runs = arms.get(arm) or []
+            if len(runs) < min_runs:
+                found.append(f"{arm} has {len(runs)} runs, need {min_runs}")
+            for run in runs:
+                problem = run_problem(run, arm, required)
+                if problem:
+                    found.append(problem)
+                if run.get("error"):
+                    errored.append({"case": name, "arm": arm, "error": run["error"]})
+                skill = [g for g in run.get("graders") or [] if g.get("name") == "skill-fired"]
+                if content and arm == "with" and run.get("passed") is True and skill and skill[0].get("passed") is False:
+                    no_skill.append(name)
+        problems += [{"case": name, "problem": p} for p in found]
+        if not found:
+            valid.append(name)
+    present = sorted(set(names) & set(expected))
+    missing = sorted(set(expected) - set(names))
+    verdict = "valid" if not problems and not missing else "invalid"
+    return {"scope": scope, "skills": list(skills), "minRuns": min_runs, "verdict": verdict,
+            "fullSuiteValid": verdict == "valid" and scope == "full" and set(skills) == set(SUITE_SKILLS),
+            "expected": len(expected), "present": len(present), "validCases": len(set(valid)),
+            "coverage": f"{len(present)}/{len(expected)}", "validCoverage": f"{len(set(valid))}/{len(expected)}",
+            "missing": missing, "outOfScope": unscoped, "erroredRuns": errored,
+            "contentPassWithoutSkill": sorted(set(no_skill)), "problems": problems}
+
+
+def validation_markdown(v):
+    lines = ["", "## Result validity", "",
+             f"Verdict: **{v['verdict'].upper()}** for scope `{v['scope']}` with at least {v['minRuns']} run(s) per arm; "
+             f"full-suite valid: {v['fullSuiteValid']}. Upstream scores above are copied as reported.", "",
+             f"- Expected cases present: {v['coverage']}; valid cases: {v['validCoverage']}",
+             f"- Missing cases: {len(v['missing'])}" + "".join(f"; {c}" for c in v["missing"]),
+             f"- Errored runs: {len(v['erroredRuns'])}" + "".join(f"; {e['case']} ({e['arm']})" for e in v["erroredRuns"]),
+             f"- Content passes without a Skill call: {len(v['contentPassWithoutSkill'])}"
+             + "".join(f"; {c}" for c in v["contentPassWithoutSkill"])]
+    lines += [f"- {p['case'] or 'suite'}: {p['problem']}" for p in v["problems"]]
+    return lines
+
+
+def load_result(source):
+    return redact(json.loads(Path(source).read_text()))
+
+
+def summarize(source, json_out, md_out, command, scope="full", min_runs=1, skills=SUITE_SKILLS):
+    redacted = load_result(source)
     redacted["pairedOutcomes"] = paired_outcomes(redacted)
+    redacted["validation"] = validate(redacted, scope, min_runs, skills)
     for out in (json_out, md_out):
         if Path(out).exists():
             raise SystemExit(f"{out} exists; pass a new name.")
     Path(json_out).write_text(json.dumps(redacted, indent=2) + "\n")
-    Path(md_out).write_text(summary_markdown(redacted, command), encoding="utf-8")
-    return 0
+    text = summary_markdown(redacted, command) + "\n".join(validation_markdown(redacted["validation"])) + "\n"
+    Path(md_out).write_text(text, encoding="utf-8")
+    return 0 if redacted["validation"]["verdict"] == "valid" else 2
+
+
+def validate_results(source, scope="full", min_runs=1, skills=SUITE_SKILLS):
+    result = validate(load_result(source), scope, min_runs, skills)
+    print(json.dumps(result, indent=2))
+    return 0 if result["verdict"] == "valid" else 2
+
+
+def positive_int(text):
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {value}")
+    return value
 
 
 def main(argv=None):
@@ -365,12 +484,22 @@ def main(argv=None):
     s.add_argument("--json-out", type=Path, required=True)
     s.add_argument("--md-out", type=Path, required=True)
     s.add_argument("--command", default="claude plugin eval .")
+    v = sub.add_parser("validate-results")
+    v.add_argument("aggregate", type=Path)
+    for p in (s, v):
+        p.add_argument("--scope", choices=("smoke", "full"), default="full")
+        p.add_argument("--min-runs", type=positive_int, default=1, help="minimum runs required per arm and case (>= 1)")
+        p.add_argument("--skill", action="append", choices=SUITE_SKILLS,
+                       help="limit expected cases to these skills (repeatable; default all)")
     args = parser.parse_args(argv)
+    skills = tuple(args.skill or SUITE_SKILLS) if args.action in ("summarize", "validate-results") else None
     if args.action == "build":
         return build()
     if args.action == "check":
         return check()
-    return summarize(args.aggregate, args.json_out, args.md_out, args.command)
+    if args.action == "validate-results":
+        return validate_results(args.aggregate, args.scope, args.min_runs, skills)
+    return summarize(args.aggregate, args.json_out, args.md_out, args.command, args.scope, args.min_runs, skills)
 
 
 if __name__ == "__main__":
