@@ -249,7 +249,64 @@ def strict_scalar(raw):
     return raw
 
 
+# Agent Skills SKILL.md frontmatter rules (https://github.com/agentskills/agentskills).
+SKILL_KEYS = {"name", "description", "license", "compatibility", "metadata", "allowed-tools"}
+SKILL_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+SKILLS = ("bambu-print-recipes", "model-assembly-sheet", "physical-model-prep", "precedent-dossier",
+          "printables-entourage", "rhino-safe-capture", "sheet-review", "stl-fit-and-repair", "sun-study")
+
+
+def skill_spec_errors(text, folder):
+    """Return the ways one SKILL.md breaks the Agent Skills frontmatter rules; empty when it conforms."""
+    text = text.replace("\r\n", "\n")
+    meta, body = frontmatter(text), text[re.match(r"---\n.*?\n---\n", text, re.S).end():]
+    errors = [f"unknown key: {key}" for key in sorted(set(meta) - SKILL_KEYS)]
+    name = meta.get("name", "")
+    if name != folder:
+        errors.append(f"name {name!r} differs from folder {folder!r}")
+    if not SKILL_NAME.fullmatch(name) or len(name) > 64:
+        errors.append(f"name {name!r} is not 1-64 lowercase letters, digits and single inner hyphens")
+    try:
+        description = strict_scalar(meta.get("description", ""))
+        if not 1 <= len(description) <= 1024:
+            errors.append(f"description is {len(description)} characters, not 1-1024")
+    except ValueError as error:
+        errors.append(f"description: {error}")
+    if not body.strip():
+        errors.append("body is empty")
+    return errors
+
+
 class SkillFrontmatterTests(unittest.TestCase):
+    def test_every_skill_folder_meets_the_agent_skills_spec(self):
+        folders = sorted(p.name for p in (eval_common.ROOT / "skills").iterdir() if p.is_dir())
+        self.assertEqual(tuple(folders), SKILLS)  # A new skill folder must be added here, so it cannot skip the check.
+        for folder in folders:
+            with self.subTest(skill=folder):
+                text = (eval_common.ROOT / "skills" / folder / "SKILL.md").read_text(encoding="utf-8")
+                self.assertEqual(skill_spec_errors(text, folder), [])
+
+    def test_spec_check_rejects_each_mutation(self):
+        good = "---\nname: demo-skill\ndescription: Plain text, no colon-space.\n---\n\n# Demo\n"
+        self.assertEqual(skill_spec_errors(good, "demo-skill"), [])
+        self.assertEqual(skill_spec_errors(good.replace("\n", "\r\n"), "demo-skill"), [])
+        mutations = [  # (old, new, folder, expected error)
+            ("no colon-space.", "Direct sun only: not for glare.", "demo-skill", "plain scalar is not strict YAML"),
+            ("name: demo-skill", "name: other-skill", "demo-skill", "differs from folder"),
+            ("Plain text, no colon-space.", "x" * 1025, "demo-skill", "description is 1025 characters"),
+            ("---\nname", "---\nversion: 1\nname", "demo-skill", "unknown key: version"),
+            ("demo-skill", "demo--skill", "demo--skill", "single inner hyphens"),
+            ("demo-skill", "-demo", "-demo", "single inner hyphens"),
+            ("demo-skill", "Demo-Skill", "Demo-Skill", "single inner hyphens"),
+            ("demo-skill", "d" * 65, "d" * 65, "single inner hyphens"),
+            ("\n# Demo\n", "", "demo-skill", "body is empty"),
+        ]
+        for old, new, folder, expected in mutations:
+            with self.subTest(mutation=new[:40]):
+                errors = skill_spec_errors(good.replace(old, new), folder)
+                self.assertTrue(any(expected in e for e in errors), errors)
+
+
     def test_sun_study_description_is_a_strict_yaml_scalar(self):
         meta = frontmatter((eval_common.ROOT / "skills/sun-study/SKILL.md").read_text(encoding="utf-8"))
         self.assertEqual(set(meta), {"name", "description"})
